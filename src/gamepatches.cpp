@@ -749,6 +749,7 @@ namespace pdnet::gamepatches
         PushMenuFn g_pushMenu = nullptr; // the original functions (trampolines)
         PopMenuFn g_popMenu = nullptr;
         std::atomic<bool> g_editorFromLobby{ false };
+        bool g_noLobbyPreviewTold = false; // the lobby Lab's "no skill preview" line was logged this visit
         int32_t g_lobbyVariable2 = 0; // menu variable 2 as the lobby had it when its Arsenal Lab button was used
         void RestoreLobbyVariable2() { MenuVariables()[2] = g_lobbyVariable2; }
         // The lobby ended while its Arsenal editor was open (LobbyEnded): leaving the editor then opens livegterr, the
@@ -5585,6 +5586,7 @@ namespace pdnet::gamepatches
         if (!g_pushMenu || current != kLobbyMenu) return false;
         Log(L"menu: invite button in the lobby - opening the Arsenal Lab (red hand on until back in the lobby)");
         g_editorFromLobby = true;
+        g_noLobbyPreviewTold = false; // logged once per visit
         g_lobbyEndedInEditor = false;
         SetLobbyAvailable(false); // like the lobby's own menus: the match can't start while this player is in the Lab
         // The lobby's script uses variable 0 too (0 or 1), so only a value with no list behind it is changed (see
@@ -7540,10 +7542,25 @@ namespace pdnet::gamepatches
             return g_labPlayer(args);
         }
 
+        // No skill preview in the lobby's Arsenal Lab (2026-11-27, the user): the preview runs the town session under
+        // the Lab, which puts this PC's game in match state (game state 6), and a lobby host in that state no longer
+        // takes joining players (eeeet's and toaf's logs: the join connects, then the joiner's game gives up; the
+        // keepalive drops a member during the session). Without the preview the Lab is as it was before Experimental 135
+        // and players can join while the host edits. The multiplayer menu's Lab (no lobby) keeps the preview.
         int64_t HookedLabPreviewMode(int32_t* args)
         {
             int64_t result = g_labPreviewMode(args);
             if (result == 1) return result;
+            if (g_editorFromLobby)
+            {
+                if (!g_noLobbyPreviewTold)
+                {
+                    g_noLobbyPreviewTold = true;
+                    Log(L"preview: the lobby's Arsenal Lab - no skill preview (its town session stops players joining the lobby)");
+                }
+                return result;
+            }
+            g_noLobbyPreviewTold = false;
             int menu = CurrentMenu(MenuManager());
             return menu == kEditorMenu || menu == kStockMenu ? 1 : result;
         }
@@ -7555,6 +7572,11 @@ namespace pdnet::gamepatches
             bool noPlayer = *reinterpret_cast<uint64_t*>(At(0x1404bc9d8)) == 0;
             if ((what == 102 || what == 104) && (g_previewTown ? !PreviewPlayerReady() : noPlayer))
             {
+                if (!g_previewTown && g_editorFromLobby) // never a town session under the lobby (HookedLabPreviewMode)
+                {
+                    Log(L"preview: asked for in the lobby's Arsenal Lab - not started");
+                    return 0;
+                }
                 if (!g_previewTown)
                 {
                     if (g_previewTownClosing)

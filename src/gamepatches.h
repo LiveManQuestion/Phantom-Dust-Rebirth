@@ -75,6 +75,10 @@ namespace pdnet::gamepatches
     void LobbyVariants(const std::string& lobbyId, const std::vector<LobbyVariant>& members);
     void LobbyVariantsLeft(const std::string& lobbyId);
 
+    // xsapi's title storage had no copy of gsdata_<lang>.dat to give the game (TitleStorage.TitleStorageService.cpp), so
+    // no stored online copy will come over the file's skill data: mods' skill data goes on without waiting for it.
+    void SkillDataNotStored();
+
     // True while the save's multiplayer profile is the active one (online play; the story uses the other).
     bool MultiplayerProfile();
 }

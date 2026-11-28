@@ -11,7 +11,7 @@ folder that stays put and double-click `Setup.bat`.
 
 ## Features
 
-Everything here is in the current Stable (Stable 16). *(Not yet confirmed)* means it hasn't been checked in a real match
+Everything here is in the current Stable (Stable 17). *(Not yet confirmed)* means it hasn't been checked in a real match
 yet. Newer work goes into Experimental builds first.
 
 **Playing online**
@@ -20,8 +20,12 @@ yet. Newer work goes into Experimental builds first.
 - Works with the Microsoft Store version and with unpacked copies, and on Linux (wine-uwp, or the Flatpak).
 - Your own player name (up to 16 characters), kept when the game is reinstalled. Saves are kept on your PC.
 - Joins that survive slow or lost connection notices, PCs with wrong clocks, and short connection drops (matches pause
-  instead of freezing, and wait up to 20 s for a player whose connection goes quiet instead of dropping them *(not yet
-  confirmed)*). Epic's relay is used automatically when two PCs can't reach each other directly.
+  instead of freezing, and wait up to 20 s for a player whose connection goes quiet instead of dropping them).
+  Epic's relay is used automatically when two PCs can't reach each other directly.
+- When two players lose their connection to each other in a match, their game packets also go through another player
+  who reaches both, so the match goes on for everyone *(new in Stable 17, not yet confirmed)*.
+- The game keeps running when alt-tabbed, so others can join and nobody is dropped; looking for a lobby closes old
+  connections; crashes are written to the log *(new in Stable 17)*.
 - Empty lobbies hidden; lobby join and leave crashes fixed.
 - Setup lets the game through the Windows Firewall, and pdnet checks the network at start-up and logs what blocks it.
 - Lobby announcements in Discord (opened, who joined, full, closed).
@@ -59,7 +63,7 @@ yet. Newer work goes into Experimental builds first.
   there no longer freezes it.
 - Max Credits & Skills in the shop: up to 5,000,000 credits and 80 of every skill, DLC included.
 
-**Character select** *(new in Stable 16, not yet confirmed)*
+**Character select** *(new in Stable 16)*
 - X switches between the players and the monsters, with a portrait for every monster.
 - Y opens the Advanced list: every player character plus Germano, Belono and the story's NPCs (Ai, Mikan, Mac,
   Baroness and others), in pages (LB / RB or Q / E). After picking one you choose its colour, its movement (jump or
@@ -67,13 +71,16 @@ yet. Newer work goes into Experimental builds first.
 - Advanced picks work online: each player's pick is shared through the lobby and built on every PC, with its own
   lobby banner, and Theatre films keep them.
 
-**Mods** *(new in Stable 16, not yet confirmed)*
-- Mods load through Torphedo's PDPL mod loader, which comes with the kit.
-- The Mods list (in the multiplayer menu, where Quick Join was) turns mods on and off and sets their order. It shows
-  your own mods and the ones from Rebirth's mod catalog; catalog mods download and update at the next game start.
-- A lobby carries its host's mods: a player whose mods differ is told, and the game sets their next start to the
-  lobby's mods. Modded lobbies are Unrated.
-- Mods can change skill data, and map mods show up as new maps in the map picker, with their previews.
+**Mods**
+- Mods load through Torphedo's PDPL mod loader, which comes with the kit, on Windows and on Linux.
+- The Mods list (in the multiplayer menu, where Quick Join was) turns mods on and off. It shows your own mods and the
+  ones from Rebirth's mod catalog, in two columns; Y checks for new releases *(new in Stable 17)*.
+- Mods and maps switch on and off without restarting the game *(new in Stable 17, not yet confirmed)*.
+- Anyone can join a modded lobby: its mods load once you're in, with a Loading mods pop-up; maps you don't have show
+  as Modded map. Modded lobbies are Unrated *(new in Stable 17)*.
+- Mods can change skill data, and map mods show up as new maps in the map picker, with their previews; large map mods
+  (over 16 MB) load whole.
+- Skill packs: SkillEditor .sp4 files, custom text and animations included *(new in Stable 17, not yet confirmed)*.
 
 **Menus**
 - "Rebirth" title artwork and the build version on the main menu.
@@ -96,7 +103,9 @@ yet. Newer work goes into Experimental builds first.
 - Quieter start-up logos, and the game's volume is remembered.
 - PD Helper modpacks stay loaded through matches.
 - No pausing when the game is minimized.
-- One-click `Setup.bat`, `Remove.bat`, `Collect-Log.bat` and `Edit-Settings.bat`.
+- One-click `Setup.bat`, `Remove.bat`, `Collect-Log.bat` and `Edit-Settings.bat`; on Linux, PD Helper and Collect logs
+  in the app menu.
+- Logs name players by their in-game name, not the PC's user or computer name.
 
 ## Building
 

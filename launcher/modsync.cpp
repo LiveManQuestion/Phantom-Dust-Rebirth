@@ -34,6 +34,7 @@ namespace modsync
             std::string sha, tag; // sha256 of the archive (lobbies compare it), the release tag (catalog mods)
             std::vector<std::string> pluginFiles; // plugins/*.dll|exe (step 8)
             std::string category;                 // mod-info.ini's category= (or pdmod.json's), e.g. Map
+            std::string tags;                     // mod-info.ini's tags= (or pdmod.json's), comma-separated: shown in the Mods list
             bool isMap = false;                   // a new map (.alr + .dat at the archive's root): a map slot, not copied to PDPL
             std::string warning;                  // shown in the Mods list, doesn't stop the mod (step 8)
             std::vector<std::string> after, before, touches, files; // files: lowercase game paths
@@ -421,7 +422,7 @@ namespace modsync
         bool LoadCache(const std::wstring& file, Mod& m)
         {
             std::string text = ReadText(file);
-            if (text.rfind("modinfo 2\n", 0) != 0) return false; // 2: category (mod-info.ini) kept too
+            if (text.rfind("modinfo 3\n", 0) != 0) return false; // 2: category (mod-info.ini) kept too; 3: tags
             std::string idHint;
             for (const auto& line : Split(text, '\n'))
             {
@@ -439,6 +440,7 @@ namespace modsync
                 else if (k == "before") m.before = Split(v, ',');
                 else if (k == "sha") m.sha = v;
                 else if (k == "category") m.category = v;
+                else if (k == "tags") m.tags = v;
             }
             m.read = true;
             return true;
@@ -446,9 +448,9 @@ namespace modsync
 
         void SaveCache(const std::wstring& file, const Mod& m)
         {
-            std::string t = "modinfo 2\n";
+            std::string t = "modinfo 3\n";
             t += "id=" + Field(m.id) + "\nname=" + Field(m.name) + "\nversion=" + Field(m.version) + "\nauthor=" + Field(m.author) +
-                 "\ndescription=" + Field(m.description) + "\nonline=" + m.online + "\nafter=" + Join(m.after, ',') + "\nbefore=" + Join(m.before, ',') + "\nsha=" + m.sha + "\ncategory=" + Field(m.category) + "\n";
+                 "\ndescription=" + Field(m.description) + "\nonline=" + m.online + "\nafter=" + Join(m.after, ',') + "\nbefore=" + Join(m.before, ',') + "\nsha=" + m.sha + "\ncategory=" + Field(m.category) + "\ntags=" + Field(m.tags) + "\n";
             for (const auto& f : m.files) t += "f " + f + "\n";
             WriteText(file, t);
         }
@@ -509,6 +511,7 @@ namespace modsync
                     m.after = JsonGetStrings(json, "load_after");
                     m.before = JsonGetStrings(json, "load_before");
                     m.category = JsonGetString(json, "category");
+                    m.tags = Join(JsonGetStrings(json, "tags"), ',');
                 }
                 else g_log(L"mods: %s: pdmod.json couldn't be read", m.file.c_str());
             }
@@ -530,6 +533,7 @@ namespace modsync
                         else if (k == "author" && m.author.empty()) m.author = v;
                         else if (k == "desc" && m.description.empty()) m.description = v;
                         else if (k == "category" && m.category.empty()) m.category = v;
+                        else if (k == "tags" && m.tags.empty()) m.tags = v;
                     }
             }
             m.read = true;
@@ -853,127 +857,6 @@ namespace modsync
             return out.empty() ? "release" : out;
         }
 
-        // ---- skill packs (.sp4, SkillEditor's format; github.com/Torphedo/SkillEditor, src/mods.cxx) ----
-        // The game's skill file (gsdata_<lang>.dat, 0x44004 bytes, as in memory): u32 size, 4 x u32, u32 skill limit, then
-        // 752 skills of 0x90 at 0x18; at 0x34004 the text header (u32 text size, entry count, table size, 2 x u32) and at
-        // 0x34018 the entries (u32 index, u32 name, u32 description: offsets from the entry itself) and the strings.
-        // A pack: "SP4\0", at 0x20 u16 version 4, u16 skills, u16 animation profiles; at 0x30 the skills (0x90 data, u16
-        // slot, u16 name and u16 description offset into the pack's strings), then the profiles (0x72 data, u16 slot, 12
-        // pad), then the strings. As SkillEditor's install_skill_pack: each skill replaces its slot; its text goes over
-        // its text id's (none when the name is empty); profiles are memory the game keeps elsewhere (anims, for pdnet).
-        constexpr size_t kGsdata = 0x44004, kTextHeader = 0x34004, kTextPtrs = 0x34018;
-        struct SkillText
-        {
-            std::string& g;
-            uint32_t U(size_t at) const { uint32_t v = 0; if (at + 4 <= g.size()) memcpy(&v, &g[at], 4); return v; }
-            void P(size_t at, uint32_t v) { if (at + 4 <= g.size()) memcpy(&g[at], &v, 4); }
-            size_t Len(size_t at) const { size_t n = 0; while (at + n < g.size() && g[at + n]) ++n; return n; }
-            void Move(size_t to, size_t from, size_t n)
-            {
-                if (from >= g.size() || to >= g.size()) return;
-                n = (std::min)(n, g.size() - (std::max)(to, from));
-                memmove(&g[to], &g[from], n);
-            }
-            size_t Entry(uint32_t id) const { return kTextPtrs + static_cast<size_t>(id) * 12; }
-
-            // expand_text_table
-            void Expand(uint32_t size)
-            {
-                uint32_t count = U(kTextHeader + 4);
-                if (size > 5000 || size <= count || count == 0) return;
-                size_t bytes = static_cast<size_t>(size - count) * 12, buf = Entry(count);
-                size_t bufSize = U(kTextHeader) - count - 20;
-                Move(buf + bytes, buf, bufSize);
-                if (buf + bytes <= g.size()) memset(&g[buf], 0, bytes);
-                for (uint32_t i = 0; i < count; ++i) P(Entry(i) + 4, U(Entry(i) + 4) + static_cast<uint32_t>(bytes)), P(Entry(i) + 8, U(Entry(i) + 8) + static_cast<uint32_t>(bytes));
-                for (uint32_t i = count; i < size; ++i)
-                {
-                    size_t prev = Entry(i - 1), descAt = prev + U(prev + 8);
-                    P(Entry(i), U(prev) + 1);
-                    P(Entry(i) + 4, U(prev + 8) + 1 + static_cast<uint32_t>(Len(descAt) + 1));
-                    P(Entry(i) + 8, U(Entry(i) + 4) + 1);
-                }
-                P(kTextHeader + 4, size);
-                P(kTextHeader + 8, U(kTextHeader + 8) + static_cast<uint32_t>(bytes));
-                size_t last = Entry(size - 1), end = last + U(last + 8);
-                P(kTextHeader, static_cast<uint32_t>(end + Len(end) + 1 - kTextHeader));
-            }
-
-            // shift_textbuf
-            void Shift(size_t at, size_t newLen, uint32_t id, bool isName)
-            {
-                int64_t diff = static_cast<int64_t>(newLen) - static_cast<int64_t>(Len(at) + 1);
-                if (diff <= 0) return;
-                P(kTextHeader, U(kTextHeader) + static_cast<uint32_t>(diff) + 1);
-                int64_t remaining = static_cast<int64_t>(U(kTextHeader)) - static_cast<int64_t>(at - kTextHeader);
-                size_t target = at + Len(at) + 1;
-                if (remaining > 0) Move(target + static_cast<size_t>(diff), target, static_cast<size_t>(remaining));
-                if (target + diff <= g.size()) memset(&g[target], 0, static_cast<size_t>(diff));
-                for (uint32_t i = id + 1; i < U(kTextHeader + 4); ++i)
-                    P(Entry(i) + 4, U(Entry(i) + 4) + static_cast<uint32_t>(diff)), P(Entry(i) + 8, U(Entry(i) + 8) + static_cast<uint32_t>(diff));
-                if (isName) P(Entry(id) + 8, U(Entry(id) + 8) + static_cast<uint32_t>(diff));
-            }
-
-            // save_skill_text
-            void Save(uint32_t id, const std::string& name, const std::string& desc)
-            {
-                if (U(kTextHeader + 4) <= id) Expand(id + 5);
-                if (U(kTextHeader + 4) <= id) return;
-                size_t e = Entry(id);
-                Shift(e + U(e + 4), name.size() + 1, id, true);
-                Shift(e + U(e + 8), desc.size() + 1, id, false);
-                size_t n = e + U(e + 4), d = e + U(e + 8);
-                if (n + name.size() + 1 <= g.size()) memcpy(&g[n], name.c_str(), name.size() + 1);
-                if (d + desc.size() + 1 <= g.size()) memcpy(&g[d], desc.c_str(), desc.size() + 1);
-            }
-        };
-
-        // The text table as the game has it in memory: in the file each entry's name and description offsets count from the
-        // end of the table; once loaded, from the entry itself (seen in the game's memory, 2026-11-26: every string the
-        // same, the offsets moved by (count - entry) x 12). SkillEditor works on memory, so the packs go on in that layout,
-        // and pdnet writes the result into memory as it is.
-        bool ToMemoryLayout(std::string& g)
-        {
-            if (g.size() != kGsdata) return false;
-            SkillText t{ g };
-            uint32_t count = t.U(kTextHeader + 4);
-            if (count == 0 || count > 5000 || kTextPtrs + static_cast<size_t>(count) * 12 > g.size()) return false;
-            for (uint32_t i = 0; i < count; ++i)
-            {
-                uint32_t shift = (count - i) * 12;
-                t.P(t.Entry(i) + 4, t.U(t.Entry(i) + 4) + shift);
-                t.P(t.Entry(i) + 8, t.U(t.Entry(i) + 8) + shift);
-            }
-            return true;
-        }
-
-        // One pack onto the skill file; its animation profiles added to `anims` (u16 slot + 0x72 bytes each).
-        bool ApplySkillPack(std::string& gsdata, const std::string& pack, std::string& anims, int& skills, std::string& slots, std::string& why)
-        {
-            auto u16 = [&](size_t at) -> uint32_t { return at + 2 <= pack.size() ? static_cast<uint8_t>(pack[at]) | static_cast<uint8_t>(pack[at + 1]) << 8 : 0; };
-            if (pack.size() < 0x30 || pack.compare(0, 4, std::string("SP4\0", 4)) != 0 || u16(0x20) != 4) { why = "not a version 4 skill pack (SkillEditor 3.2 and newer save those)"; return false; }
-            uint32_t count = u16(0x22), profiles = u16(0x24);
-            size_t animAt = 0x30 + static_cast<size_t>(count) * 0x96, poolAt = animAt + static_cast<size_t>(profiles) * 0x80;
-            if (poolAt > pack.size() || gsdata.size() != kGsdata) { why = "cut short"; return false; }
-            std::string pool = pack.substr(poolAt);
-            auto text = [&](uint32_t at) { std::string s; for (size_t i = at; i < pool.size() && pool[i]; ++i) s += pool[i]; return s; };
-            SkillText t{ gsdata };
-            for (uint32_t i = 0; i < count; ++i)
-            {
-                size_t e = 0x30 + static_cast<size_t>(i) * 0x96;
-                uint32_t slot = u16(e + 0x90), nameAt = u16(e + 0x92), descAt = u16(e + 0x94);
-                if (slot >= 752) continue;
-                memcpy(&gsdata[0x18 + static_cast<size_t>(slot) * 0x90], &pack[e], 0x90);
-                slots += std::to_string(slot) + "\n"; // written whole by pdnet (the game runs on its online copy)
-                ++skills;
-                if (static_cast<int64_t>(descAt) - static_cast<int64_t>(nameAt) <= 1) continue; // no name: the skill keeps its text
-                t.Save(u16(e), text(nameAt), text(descAt)); // the skill's text id (its first field)
-            }
-            for (uint32_t i = 0; i < profiles; ++i)
-                anims += pack.substr(animAt + static_cast<size_t>(i) * 0x80 + 0x72, 2) + pack.substr(animAt + static_cast<size_t>(i) * 0x80, 0x72);
-            return true;
-        }
-
         // A zip of stored files, always the same bytes for the same files: sorted names, no compression, a fixed time.
         uint32_t Crc32(const std::string& data)
         {
@@ -1069,7 +952,7 @@ namespace modsync
                 std::wstring lower = LowerW(e.name);
                 if (e.dir)
                 {
-                    if (root && (lower == L"plugins" || lower == L"disabled")) continue;
+                    if (root && (lower == L"plugins" || lower == L"disabled" || lower == L"skills")) continue; // skills\: the skill packs (pdlaunch)
                     n += LooseFiles(dir + L"\\" + e.name, false);
                 }
                 else if (!root || (!IsArchive(e.name) && Extension(e.name) != L".dll" && Extension(e.name) != L".exe" && Extension(e.name) != L".tmp"))
@@ -1460,7 +1343,15 @@ namespace modsync
             auto bootOnly = [](const std::string& touches)
             {
                 for (const auto& t : Split(touches, ','))
-                    if (t != "maps" && t != "models" && t != "animation" && t != "audio" && t != "ui") return true;
+                    // "skills" live too (2026-11-28): pdnet puts the game's own skill data back (its full copy from before
+                    // any pack) and has SkillEditor's plugin load the packs still on, a second after the change
+                    // (SkillPackLoader): on, off and updates alike.
+                    if (t != "maps" && t != "models" && t != "animation" && t != "audio" && t != "ui" && t != "skills") return true;
+                return false;
+            };
+            auto skills = [](const std::string& touches)
+            {
+                for (const auto& t : Split(touches, ',')) if (t == "skills") return true;
                 return false;
             };
             std::map<std::string, std::string> before; // what's loaded of them: id -> sha256 (12)
@@ -1475,7 +1366,7 @@ namespace modsync
             {
                 if (f[0] != "mod") continue;
                 f.resize((std::max<size_t>)(f.size(), 17));
-                if (f[2] == "on" && !f[12].empty() && f[11].rfind("has plugins", 0) != 0 && bootOnly(f[8])) before[f[1]] = f[16];
+                if (f[2] == "on" && !f[12].empty() && f[11].rfind("has plugins", 0) != 0 && (bootOnly(f[8]) || skills(f[8]))) before[f[1]] = f[16];
             }
             // Such a mod keeps the state it started with, and everything else changes now (2026-11-23: a harmless test mod
             // turned off held back a lobby's maps). Only a lobby's own mods (gameplay ones) must match exactly: then why
@@ -1483,10 +1374,12 @@ namespace modsync
             std::string why;
             for (auto& m : mods)
             {
-                if (m.path.empty() || m.problem.rfind("has plugins", 0) == 0 || !bootOnly(Join(m.touches, ','))) continue;
+                std::string touches = Join(m.touches, ',');
+                if (m.path.empty() || m.problem.rfind("has plugins", 0) == 0 || !(bootOnly(touches) || skills(touches))) continue;
                 auto was = before.find(m.id);
                 bool loaded = was != before.end(), same = loaded == m.enabled && (!loaded || was->second == m.sha.substr(0, 12));
                 if (same) continue;
+                if (!bootOnly(touches)) continue; // a skill mod turned on, off or updated: now (pdnet puts the game's own skill data back and loads the packs still on)
                 if (lobbyStart && m.online != "local") { why += (why.empty() ? "" : ", ") + (m.name.empty() ? m.id : m.name); continue; }
                 m.enabled = loaded;
                 if (loaded && was->second != m.sha.substr(0, 12)) m.keepCopy = true, m.sha = was->second;
@@ -1587,7 +1480,17 @@ namespace modsync
                 if (map.alr.empty() || map.dat.empty()) { log(L"mods: %S: its map files couldn't be read - no map slot", m.id.c_str()); continue; }
                 maps.push_back(std::move(map));
             }
-            mapslots::Generate(gameDir, pdplDir, pdnetDir, maps, log);
+            // Every mod's preview image (preview.png, or a picture at its root), for the Mods list, on or off.
+            std::vector<mapslots::MapMod> previews;
+            for (const auto& m : mods)
+            {
+                if (m.path.empty()) continue; // not downloaded
+                mapslots::MapMod p{ m.id, m.name };
+                for (const auto& f : m.files)
+                    if (Lower(f) == "preview.png") { ExtractGameFile(m, f, p.preview); break; }
+                if (!p.preview.empty()) previews.push_back(std::move(p));
+            }
+            mapslots::Generate(gameDir, pdplDir, pdnetDir, maps, previews, log);
         }
         else log(L"mods: game folder unknown - map slots not made");
 
@@ -1601,6 +1504,59 @@ namespace modsync
             CreateDirectoryW(skillDir.c_str(), nullptr);
             for (const auto& f : List(skillDir))
                 if (!f.dir) DeleteFileW((skillDir + L"\\" + f.name).c_str());
+            // Skill packs (.sp4) of the mods that are on: into LocalState\pdnet\mod-skills\packs, listed in packs.txt
+            // (lowest mod first, so the top one wins a slot two packs change). pdnet has SkillEditor's PDPL plugin
+            // (skill_loader.dll, kit) load each with its "load" command, by full path, whenever the game has loaded
+            // its skill data (SkillPackLoader). Not PDPL's /skills/ folder: the plugin loading from there itself, in
+            // its hook on the game's skill loading, crashed the game at start (2026-11-28, both builds); pdlaunch-*
+            // files left there are deleted.
+            {
+                std::wstring skillsDir = pdplDir + L"\\skills";
+                for (const auto& f : List(skillsDir))
+                    if (!f.dir && LowerW(f.name).rfind(L"pdlaunch-", 0) == 0) DeleteFileW((skillsDir + L"\\" + f.name).c_str());
+                std::wstring packDir = skillDir + L"\\packs";
+                CreateDirectoryW(packDir.c_str(), nullptr);
+                for (const auto& f : List(packDir))
+                    if (!f.dir) DeleteFileW((packDir + L"\\" + f.name).c_str());
+                std::string list, names;
+                int n = 0;
+                for (auto m = mods.rbegin(); m != mods.rend(); ++m)
+                {
+                    bool mounted = m->enabled && !m->path.empty() && (m->problem.empty() || m->problem.rfind("has plugins", 0) != 0);
+                    if (!mounted) continue;
+                    std::vector<std::string> packFiles;
+                    for (const auto& p : m->files)
+                        if (p.size() > 4 && Lower(p.substr(p.size() - 4)) == ".sp4") packFiles.push_back(p);
+                    std::sort(packFiles.begin(), packFiles.end());
+                    for (const auto& p : packFiles)
+                    {
+                        std::string pack;
+                        if (!ExtractGameFile(*m, p, pack)) { log(L"mods: %S: couldn't read %S", m->id.c_str(), p.c_str()); continue; }
+                        if (pack.size() < 4 || pack.compare(0, 3, "SP4") != 0) { log(L"mods: %S: %S isn't a skill pack (no SP4 header) - not used", m->id.c_str(), p.c_str()); continue; }
+                        // <order>-<mod>-<sha>.sp4: plain characters (no quoting on the plugin's command line), and a
+                        // different mod or version gives a different packs.txt (pdnet loads again only when it changes)
+                        std::string safe;
+                        for (char c : m->id) safe += (isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') ? c : '_';
+                        wchar_t name[128];
+                        swprintf_s(name, L"%03d-%S-%S.sp4", ++n, safe.substr(0, 60).c_str(), m->sha.substr(0, 8).c_str());
+                        WriteText(packDir + L"\\" + name, pack);
+                        list += Utf8(packDir + L"\\" + name) + "\n";
+                        names += (names.empty() ? "" : ", ") + m->id + "/" + p;
+                    }
+                }
+                WriteText(skillDir + L"\\packs.txt", list);
+                if (n) log(L"mods: skill packs for SkillEditor's plugin (pdnet loads them): %d (%S)", n, names.c_str());
+                // The plugin itself, from the kit (next to pdlaunch.exe), into PDPL's plugins folder.
+                wchar_t exe[MAX_PATH];
+                DWORD got = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                std::wstring kit(exe, got);
+                kit = kit.substr(0, kit.find_last_of(L'\\') + 1);
+                std::wstring plugin = kit + L"skill_loader.dll", pluginDir = pdplDir + L"\\plugins", target = pluginDir + L"\\skill_loader.dll";
+                CreateDirectoryW(pluginDir.c_str(), nullptr);
+                if (!Exists(plugin)) log(L"mods: skill_loader.dll (SkillEditor's PDPL plugin) not found next to pdlaunch.exe - skill packs can't load");
+                else if (ReadBytes(plugin) != ReadBytes(target))
+                    log(CopyFileW(plugin.c_str(), target.c_str(), FALSE) ? L"mods: skill_loader.dll put in PDPL's plugins folder" : L"mods: skill_loader.dll couldn't be put in PDPL's plugins folder");
+            }
             for (const char* lang : { "en", "ja" })
             {
                 std::string gamePath = std::string("assets/data/gstorage/gsdata_") + lang + ".dat", data, from;
@@ -1619,36 +1575,6 @@ namespace modsync
                         else log(L"mods: %S: couldn't read its gsdata_%S.dat", m.id.c_str(), lang);
                         break;
                     }
-                // Skill packs (.sp4) of the mods that are on, over that (or the game's own file): the lowest mod first,
-                // so the top one wins a slot two packs change. Their animation profiles go to anims.bin for pdnet.
-                std::string anims, packs, slots;
-                int skills = 0;
-                for (auto m = mods.rbegin(); m != mods.rend(); ++m)
-                {
-                    bool mounted = m->enabled && !m->path.empty() && (m->problem.empty() || m->problem.rfind("has plugins", 0) != 0);
-                    if (!mounted) continue;
-                    std::vector<std::string> packFiles;
-                    for (const auto& p : m->files)
-                        if (p.size() > 4 && p.compare(p.size() - 4, 4, ".sp4") == 0) packFiles.push_back(p);
-                    std::sort(packFiles.begin(), packFiles.end());
-                    for (const auto& p : packFiles)
-                    {
-                        if (data.empty() && !gameDir.empty()) data = ReadBytes(gameDir + L"\\Assets\\Data\\gstorage\\gsdata_" + Wide(lang) + L".dat");
-                        if (packs.empty() && !ToMemoryLayout(data)) data.clear(); // once, before the first pack
-                        std::string pack, why;
-                        if (data.size() != kGsdata) { log(L"mods: %S: the game's gsdata_%S.dat couldn't be read - its skill packs aren't used", m->id.c_str(), lang); break; }
-                        if (!ExtractGameFile(*m, p, pack)) { log(L"mods: %S: couldn't read %S", m->id.c_str(), p.c_str()); continue; }
-                        if (!ApplySkillPack(data, pack, anims, skills, slots, why)) { log(L"mods: %S: %S not used: %S", m->id.c_str(), p.c_str(), why.c_str()); continue; }
-                        packs += (packs.empty() ? "" : ", ") + m->id + "/" + p;
-                    }
-                }
-                if (!packs.empty())
-                {
-                    from += (from.empty() ? "" : " + ") + std::string("skill packs ") + packs;
-                    if (std::string(lang) == "en") WriteText(skillDir + L"\\anims.bin", anims); // one set: the profiles aren't per language
-                    WriteText(skillDir + L"\\gsdata_" + Wide(lang) + L".slots", slots);
-                    log(L"mods: skill packs (%S): %d skill(s), %zu animation profile(s): %S", lang, skills, anims.size() / 0x74, packs.c_str());
-                }
                 if (from.empty()) continue;
                 WriteText(skillDir + L"\\gsdata_" + Wide(lang) + L".dat", data);
                 WriteText(skillDir + L"\\gsdata_" + Wide(lang) + L".txt", from);
@@ -1675,7 +1601,7 @@ namespace modsync
             state += "mod\t" + m.id + "\t" + (m.enabled ? "on" : "off") + "\t" + Utf8(SourceName(m.source)) + "\t" + Field(m.name) + "\t" +
                      Field(m.version) + "\t" + Field(m.author) + "\t" + m.online + "\t" + Join(m.touches, ',') + "\t" + (m.plugins ? "1" : "0") + "\t" +
                      std::to_string(m.files.size()) + "\t" + Field(m.problem) + "\t" + Field(Utf8(m.path)) + "\t" + Join(m.after, ',') + "\t" + Join(m.before, ',') + "\t" + Field(m.description) + "\t" +
-                     m.sha.substr(0, 12) + "\t" + Field(m.tag) + "\t" + Field(Join(m.pluginFiles, ';')) + "\t" + Field(m.warning) + "\t" + (m.isMap ? "map" : "") + "\n";
+                     m.sha.substr(0, 12) + "\t" + Field(m.tag) + "\t" + Field(Join(m.pluginFiles, ';')) + "\t" + Field(m.warning) + "\t" + (m.isMap ? "map" : "") + "\t" + Field(m.tags) + "\t" + Field(m.category) + "\n";
         state += conflicts;
         if (!WriteText(pdnetDir + L"\\mods-state.txt", state)) log(L"mods: couldn't write mods-state.txt");
 

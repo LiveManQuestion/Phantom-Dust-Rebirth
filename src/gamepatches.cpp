@@ -3148,23 +3148,6 @@ namespace pdnet::gamepatches
             if (g_modsSwapped) ReloadMapSlots(); // a live mod change: the game's thread, in a menu
             if (ModsPopupUp()) return buttons & 0x2020; // B only
             if ((!args || args[0] == 0) && CurrentMenu(MenuManager()) == kCharacterMenu) return CharacterSelectButtons(buttons);
-            if ((buttons & 0x1010) && (!args || args[0] == 0) && g_pushMenu && CurrentMenu(MenuManager()) == kLobbyMenu)
-            {
-                int64_t manager = MenuManager();
-                int window = *reinterpret_cast<int16_t*>(manager + 0x10402);
-                int16_t* w = window == kLobbyOptionsWindow ? WindowAt(manager, window) : nullptr;
-                static ULONGLONG lastOpen = 0;
-                // The Options window has 6 or more rows (the player list 4): its cursor is +0x12, its row count +0x16.
-                if (w && w[0x12 / 2] == kCustomSettingsRow && w[0x16 / 2] >= 5 && GetTickCount64() - lastOpen > 500)
-                {
-                    lastOpen = GetTickCount64();
-                    int64_t sound[2] = { 0, 0 };
-                    reinterpret_cast<InputFn>(At(0x140261750))(sound);
-                    OpenCustomSettings(manager);
-                    return buttons & ~0x1010ll;
-                }
-                if (w && w[0x12 / 2] == kCustomSettingsRow && w[0x16 / 2] >= 5) return buttons & ~0x1010ll;
-            }
             if (InSettings() && g_customMatch) return buttons & ~0x1010ll; // A: nothing (changes are kept as made)
             if (InSettings() && g_theatre && (!args || args[0] == 0))
             {
@@ -4312,6 +4295,22 @@ namespace pdnet::gamepatches
         {
             NoteState(args);
             int64_t manager = MenuManager();
+            // Lobby Custom Settings: A on the Options window's third row (Gamertag in the script). The game turns a list's
+            // A into an event for the script (manager +0x10414 = 5, +0x10418 the window); it is taken here, before the
+            // script's handler reads it (it would open the Gamertag player picker), and Custom Settings opens instead.
+            // (Experimental 212: a check on the buttons themselves never saw the lobby's A.)
+            if (manager && g_pushMenu && CurrentMenu(manager) == kLobbyMenu)
+            {
+                int32_t& event = *reinterpret_cast<int32_t*>(manager + 0x10414);
+                int32_t window = *reinterpret_cast<int32_t*>(manager + 0x10418);
+                if (event == 5 && window == kLobbyOptionsWindow && WindowAt(manager, window)[0x12 / 2] == kCustomSettingsRow)
+                {
+                    event = 0;
+                    int64_t sound[2] = { 0, 0 };
+                    reinterpret_cast<InputFn>(At(0x140261750))(sound); // the menu's select sound
+                    OpenCustomSettings(manager);
+                }
+            }
             if (manager && CurrentMenu(manager) == kCharacterMenu && g_forceBack.exchange(false))
             {
                 *reinterpret_cast<int32_t*>(manager + 0x10414) = 6; // the B event: the script runs its back (the Advanced list's pick is stored)
@@ -4832,6 +4831,17 @@ namespace pdnet::gamepatches
             if (int64_t row[8]; CaseRowText(args, row)) return g_drawText(row);
             if (int64_t named[8]; ColourNameText(args, named)) return g_drawText(named);
             int menu = CurrentMenu(MenuManager());
+            if (args && menu == kLobbyMenu)
+            {
+                char text[16];
+                if (CopyString(reinterpret_cast<const char*>(args[2]), text, sizeof(text)) && strcmp(text, "$GAMERTAG") == 0)
+                {
+                    int64_t renamed[8];
+                    memcpy(renamed, args, sizeof(renamed));
+                    renamed[2] = reinterpret_cast<int64_t>("Custom Settings");
+                    return g_drawText(renamed);
+                }
+            }
             if (args && GetConfig().ratedLobbies && (menu == kSessionListMenu || menu == kLobbyMenu))
             {
                 static char text[96];

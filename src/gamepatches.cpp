@@ -2748,8 +2748,14 @@ namespace pdnet::gamepatches
         {
             Log(L"gamepatch: Custom Settings opened from the lobby (%s)", g_matchMine ? L"this PC hosts: it can change them" : L"the host's, to look at");
             SetLobbyAvailable(false);
-            g_openingCustom = true;
+            // g_pushMenu is the game's own menu open (HookedPushMenu isn't in this path), so the screen's mode is set here:
+            // Experimental 214 left it unset and the row opened Online Settings.
+            g_customMatch = true;
+            g_theatre = false;
+            g_modsList = false;
+            g_settingsOpenedAt = GetTickCount64();
             *At(0x1404bbc34) = 0; // as the script's own "open menu" command does
+            Log(L"menu: open %d (from %d) as Custom Settings", kSettingsMenuId, kLobbyMenu);
             g_pushMenu(manager, kSettingsMenuId, 0);
         }
 

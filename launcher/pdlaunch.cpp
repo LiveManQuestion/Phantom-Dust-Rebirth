@@ -20,10 +20,13 @@
 #include <cstdio>
 #include <set>
 #include <string>
+#include <share.h>
 #include <thread>
 #include <vector>
 #include <SDL3/SDL.h>  // types only: SDL3.dll is loaded at run time (ReadControllers)
 #include "padshare.h"
+#include "logscrub.h"
+#include <cstdarg>
 #include "modsync.h"
 #include <bcrypt.h>
 #pragma comment(lib, "winhttp.lib")
@@ -34,18 +37,36 @@ namespace
 {
     std::wstring g_dir;
 
+    // The player's in-game name, which the log shows in place of the PC's own names (logscrub.h; the user, 2026-11-22):
+    // display_name from the kit's pdnet.ini, then the game's settings.ini.
+    const std::wstring& LogName()
+    {
+        static std::wstring name = []
+        {
+            wchar_t local[MAX_PATH] = {};
+            DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+            std::vector<std::wstring> files{ g_dir + L"pdnet.ini" };
+            if (n && n < MAX_PATH) files.push_back(std::wstring(local) + L"\\Packages\\Microsoft.MSEsper_8wekyb3d8bbwe\\LocalState\\pdnet\\settings.ini");
+            return pdnet::logscrub::ReadName(files);
+        }();
+        return name;
+    }
+
     void Log(const wchar_t* fmt, ...)
     {
         FILE* f = nullptr;
         if (_wfopen_s(&f, (g_dir + L"pdlaunch.log").c_str(), L"a, ccs=UTF-8") || !f) return;
         SYSTEMTIME t;
         GetLocalTime(&t);
-        fwprintf(f, L"%04u-%02u-%02u %02u:%02u:%02u.%03u ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        wchar_t body[4096];
         va_list args;
         va_start(args, fmt);
-        vfwprintf(f, fmt, args);
+        _vsnwprintf_s(body, _TRUNCATE, fmt, args);
         va_end(args);
-        fwprintf(f, L"\n");
+        std::wstring text = body;
+        static const std::wstring computer = pdnet::logscrub::ComputerName();
+        pdnet::logscrub::Scrub(text, LogName(), computer);
+        fwprintf(f, L"%04u-%02u-%02u %02u:%02u:%02u.%03u %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, text.c_str());
         fclose(f);
     }
 
@@ -172,6 +193,83 @@ namespace
     // opens until its mods are mounted; the game mustn't run before that hook is in, or its first files would bypass PDPL.
     // MinHook puts a jump (E9) at the start of KERNELBASE!CreateFile2, which is at the same address in every process of
     // this boot, so pdlaunch reads that byte in the game until it changes (5 s at most).
+    std::wstring GameFolder(DWORD pid) // where PDUWP.exe runs from (new map slots read the game's stage list there)
+    {
+        std::wstring dir;
+        if (HANDLE game = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid))
+        {
+            wchar_t image[MAX_PATH] = {};
+            DWORD size = MAX_PATH;
+            if (QueryFullProcessImageNameW(game, 0, image, &size)) { dir = image; dir = dir.substr(0, dir.find_last_of(L'\\')); }
+            CloseHandle(game);
+        }
+        return dir;
+    }
+
+    // Live mod loading (pdnet's mods::ApplyLive): until the game exits, mods are synced again whenever pdnet asks. Files in
+    // LocalState\pdnet, each "<number>[<tab>text]" and written whole (a .tmp renamed):
+    //   mods-live.txt   pdnet:    a new request
+    //   mods-reply.txt  pdlaunch: "<n> working" at once; "<n> ready" once everything is downloaded and the changes can be made
+    //                             while the game runs; then "<n> done", or "<n> restart <why>" / "<n> failed" (nothing changed)
+    //   mods-go.txt     pdnet:    "<n> go" when its archives are unmounted (or "<n> no": not now)
+    void WriteLive(const std::wstring& path, const std::string& text)
+    {
+        std::wstring tmp = path + L".tmp";
+        FILE* f = nullptr;
+        if (_wfopen_s(&f, tmp.c_str(), L"wb") || !f) return;
+        fwrite(text.data(), 1, text.size(), f);
+        fclose(f);
+        // The game reads the reply 20 times a second, and a file that's open can't be replaced: a lost reply left it waiting
+        // 5 minutes (2026-11-23), so it's tried until it works.
+        for (int i = 0; i < 400 && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING); ++i) Sleep(5);
+    }
+
+    std::string ReadLive(const std::wstring& path)
+    {
+        char buf[512];
+        FILE* f = _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
+        if (!f) return {};
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        fclose(f);
+        return std::string(buf, n);
+    }
+
+    void WatchLiveMods(DWORD pid, std::wstring localState)
+    {
+        std::wstring dir = localState + L"\\pdnet\\", request = dir + L"mods-live.txt", reply = dir + L"mods-reply.txt", go = dir + L"mods-go.txt";
+        HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        if (!game) return;
+        while (WaitForSingleObject(game, 250) == WAIT_TIMEOUT)
+        {
+            std::string number = ReadLive(request);
+            if (number.empty() || number.find_first_not_of("0123456789") != std::string::npos) continue;
+            DeleteFileW(request.c_str());
+            DeleteFileW(go.c_str());
+            WriteLive(reply, number + "\tworking");
+            Log(L"mods: live: the game asked for its mods again (request %S)", number.c_str());
+            std::string needs;
+            bool refused = false;
+            bool ok = modsync::Sync(localState, Log, &kModNet, Setting(L"mod_list_url", kModListUrl), GameFolder(pid), [&](const std::string& needsRestart)
+            {
+                needs = needsRestart;
+                if (!needs.empty()) return false;
+                WriteLive(reply, number + "\tready");
+                for (int i = 0; i < 100; ++i) // 10 s for the game to unmount its archives
+                {
+                    std::string answer = ReadLive(go);
+                    if (answer == number + "\tgo") return true;
+                    if (answer == number + "\tno" || WaitForSingleObject(game, 100) != WAIT_TIMEOUT) break;
+                }
+                refused = true;
+                return false;
+            });
+            DeleteFileW(go.c_str());
+            WriteLive(reply, number + (ok ? "\tdone" : !needs.empty() ? "\trestart\t" + needs.substr(0, 300) : "\tfailed"));
+            Log(L"mods: live: %s%S", ok ? L"done" : !needs.empty() ? L"not now, these load at game start: " : refused ? L"the game wasn't ready - nothing changed" : L"failed", needs.c_str());
+        }
+        CloseHandle(game);
+    }
+
     void InjectPdpl(DWORD pid, const std::wstring& localState)
     {
         if (_wcsicmp(Setting(L"mods", L"on").c_str(), L"off") == 0)
@@ -184,14 +282,8 @@ namespace
             Log(L"mods: the last start didn't reach the title screen - starting without mods (PDPL not loaded)");
             return;
         }
-        std::wstring gameDir; // the game folder: where PDUWP.exe runs from (new map slots read the game's stage list there)
-        if (HANDLE game = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid))
-        {
-            wchar_t image[MAX_PATH] = {};
-            DWORD size = MAX_PATH;
-            if (QueryFullProcessImageNameW(game, 0, image, &size)) { gameDir = image; gameDir = gameDir.substr(0, gameDir.find_last_of(L'\\')); }
-            CloseHandle(game);
-        }
+        std::wstring gameDir = GameFolder(pid);
+        for (const wchar_t* old : { L"mods-live.txt", L"mods-reply.txt", L"mods-go.txt" }) DeleteFileW((localState + L"\\pdnet\\" + old).c_str()); // from the last start
         modsync::Sync(localState, Log, &kModNet, Setting(L"mod_list_url", kModListUrl), gameDir); // catalog downloads, then PDPL's mods folder = the mod list, before PDPL reads it
         std::wstring dll = g_dir + L"pd_loader_core.dll", pdnet = g_dir + L"pdnet.dll";
         if (GetFileAttributesW(dll.c_str()) == INVALID_FILE_ATTRIBUTES)
@@ -1047,6 +1139,10 @@ namespace
 
     void ClearOldUpdate();
 
+    // An update just replaced pdlaunch.exe (CheckForUpdate): this start can hand over to the new one (wmain), so a newer
+    // launcher's work (PDPL, for one) happens on the start that installed it, not only from the next.
+    bool g_launcherReplaced = false;
+
     void CheckForUpdate()
     {
         ClearOldUpdate();
@@ -1221,6 +1317,8 @@ namespace
             std::wstring setup = fresh + L"\\Setup.bat", parentSetup = g_dir + L"..\\Setup.bat";
             if (GetFileAttributesW(setup.c_str()) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(parentSetup.c_str()) != INVALID_FILE_ATTRIBUTES) Replace(setup, parentSetup);
             Log(L"update: installed build %d (%zu files; the old files are deleted)", best, done.size());
+            for (auto& name : done)
+                if (_wcsicmp(name.c_str(), L"pdlaunch.exe") == 0) g_launcherReplaced = true;
         }
         DeleteTree(fresh);
         DeleteFileW(file.c_str());
@@ -1243,7 +1341,10 @@ namespace
         wchar_t family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
         UINT32 length = _countof(family);
         wchar_t profile[MAX_PATH];
-        if (GetPackageFamilyName(process, &length, family) != ERROR_SUCCESS || !GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH)) return {};
+        if (!GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH)) return {};
+        // wine-uwp (Linux) keeps the package identity in its environment, which pdlaunch shares with the game (RunGame)
+        if (GetPackageFamilyName(process, &length, family) != ERROR_SUCCESS &&
+            !GetEnvironmentVariableW(L"WINE_UWP_PACKAGE_FAMILY_NAME", family, _countof(family))) return {};
         return std::wstring(profile) + L"\\AppData\\Local\\Packages\\" + family + L"\\LocalState";
     }
 }
@@ -1296,6 +1397,41 @@ int Attach()
     return SUCCEEDED(result) ? 0 : 1;
 }
 
+// Linux (wine-uwp): Wine has no package debugger, so nothing starts pdlaunch with the game. wine-uwp starts pdlaunch in
+// the game's place instead (setup-linux.sh writes UWP_EXE=pdlaunch.exe and PDLAUNCH_GAME=PDUWP.exe into local.env in
+// the game's folder, where pdlaunch then is), and pdlaunch starts the game itself: suspended, with the same command
+// line and environment (wine-uwp's package identity is in it), as Windows would have. The rest is as on Windows, except
+// the kit's updates (setup-linux.sh does them before the game starts, then copies the kit into the game's folder) and
+// SDL's controllers (Wine already gives the game every pad, so SDL would read them twice). Returns the game's process
+// (its exit code is pdlaunch's, which wine-uwp passes on), or nullptr when PDLAUNCH_GAME isn't set or the game didn't start.
+HANDLE RunGame(DWORD& pid, DWORD& tid)
+{
+    wchar_t game[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"PDLAUNCH_GAME", game, MAX_PATH) || !game[0]) return nullptr;
+    std::wstring exe = game;
+    if (exe.find(L':') == std::wstring::npos && exe[0] != L'\\') exe = g_dir + exe;
+    // pdlaunch's own command line after its name (quoted or not) goes to the game
+    const wchar_t* rest = GetCommandLineW();
+    if (*rest == L'"') { rest = wcschr(rest + 1, L'"'); rest = rest ? rest + 1 : L""; }
+    else while (*rest && *rest != L' ' && *rest != L'\t') ++rest;
+    while (*rest == L' ' || *rest == L'\t') ++rest;
+    std::wstring command = L"\"" + exe + L"\"" + (*rest ? L" " + std::wstring(rest) : L"");
+    SetEnvironmentVariableW(L"PDLAUNCH_GAME", nullptr);
+    SetEnvironmentVariableW(L"UWP_EXE", game);
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi))
+    {
+        Log(L"linux: %s couldn't be started (%lu)", exe.c_str(), GetLastError());
+        return nullptr;
+    }
+    CloseHandle(pi.hThread);
+    pid = pi.dwProcessId;
+    tid = pi.dwThreadId;
+    Log(L"linux: started %s suspended (wine-uwp has no package debugger to start pdlaunch with it)", game);
+    return pi.hProcess;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     wchar_t exe[MAX_PATH];
@@ -1321,10 +1457,13 @@ int wmain(int argc, wchar_t** argv)
     }
 
     DWORD pid = 0, tid = 0;
-    for (int i = 1; i + 1 < argc; ++i)
+    bool handedOver = false; // started by the previous pdlaunch.exe right after it installed this one (below)
+    HANDLE linuxGame = RunGame(pid, tid); // Linux: pdlaunch starts the game itself (RunGame)
+    for (int i = 1; i < argc && !linuxGame; ++i)
     {
-        if (_wcsicmp(argv[i], L"-p") == 0) pid = wcstoul(argv[i + 1], nullptr, 10);
-        if (_wcsicmp(argv[i], L"-tid") == 0) tid = wcstoul(argv[i + 1], nullptr, 10);
+        if (i + 1 < argc && _wcsicmp(argv[i], L"-p") == 0) pid = wcstoul(argv[i + 1], nullptr, 10);
+        if (i + 1 < argc && _wcsicmp(argv[i], L"-tid") == 0) tid = wcstoul(argv[i + 1], nullptr, 10);
+        if (_wcsicmp(argv[i], L"-handover") == 0) handedOver = true;
     }
     if (!pid || !tid)
     {
@@ -1356,18 +1495,38 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
-    Log(L"game started (pid %lu, main thread %lu)", pid, tid);
-    KeepAttached();
+    Log(handedOver ? L"game started (pid %lu, main thread %lu) - handed over by the previous pdlaunch after its update" : L"game started (pid %lu, main thread %lu)", pid, tid);
+    if (!linuxGame) KeepAttached(); // (Windows' sign-in entry; wine-uwp starts pdlaunch every time)
     HANDLE game = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     std::wstring localState = game ? GameLocalState(game) : std::wstring();
     if (!localState.empty()) DeleteFileW(PastTitleFile(localState).c_str()); // from the last start: pdnet writes it again
-    CheckForUpdate(); // before anything loads pdnet.dll, SDL3.dll or the EOS SDK, which it may replace
+    if (!handedOver && !linuxGame) CheckForUpdate(); // (on Linux setup-linux.sh has done it) before anything loads pdnet.dll, SDL3.dll or the EOS SDK, which it may replace
+    // The update replaced pdlaunch.exe: the new one does the rest of this start (the game is still suspended; nothing is
+    // loaded into it yet). If it can't be started, this one carries on as before.
+    if (g_launcherReplaced && !handedOver)
+    {
+        std::wstring command = L"\"" + g_dir + L"pdlaunch.exe\" -p " + std::to_wstring(pid) + L" -tid " + std::to_wstring(tid) + L" -handover";
+        STARTUPINFOW si{ sizeof(si) };
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, g_dir.c_str(), &si, &pi))
+        {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            if (game) CloseHandle(game);
+            Log(L"update: handed this start over to the new pdlaunch.exe (pid %lu)", pi.dwProcessId);
+            return 0;
+        }
+        Log(L"update: the new pdlaunch.exe couldn't be started (%lu) - this one carries on", GetLastError());
+    }
     CheckClock(localState); // before pdnet starts EOS, which reads the offset
     KeepIdentity(localState, true); // before the game runs: the same player as always
-    std::thread controllers(ReadControllers, pid, localState); // until the game exits
+    std::thread controllers; // until the game exits
+    if (!linuxGame) controllers = std::thread(ReadControllers, pid, localState);
     std::thread keyboard(ReadKeyboard, pid, localState); // until the game exits
     bool injected = Inject(pid);
     if (injected) InjectPdpl(pid, localState);
+    std::thread liveMods; // until the game exits
+    if (injected && !localState.empty()) liveMods = std::thread(WatchLiveMods, pid, localState);
 
     HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, tid);
     DWORD previous = thread ? ResumeThread(thread) : static_cast<DWORD>(-1);
@@ -1381,7 +1540,16 @@ int wmain(int argc, wchar_t** argv)
         if (injected && !localState.empty()) CloseDiscordMessage(localState);
     }
     KeepIdentity(localState, false); // a first sign-in made its credential while the game ran
-    controllers.join();
+    if (controllers.joinable()) controllers.join();
     keyboard.join();
+    if (liveMods.joinable()) liveMods.join();
+    if (linuxGame) // wine-uwp passes the game's exit code on
+    {
+        WaitForSingleObject(linuxGame, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(linuxGame, &code);
+        CloseHandle(linuxGame);
+        return static_cast<int>(code);
+    }
     return injected ? 0 : 1;
 }

@@ -1247,6 +1247,7 @@ namespace pdnet::gamepatches
         // Script words: op = low byte; 0x03 call label (target = next word + imm*4), 0x0E push imm, 0x10 push result,
         // 0x11 push string (pool offset), 0x17 compare, 0x07 jump.
         constexpr uint32_t kPush2 = 0x0002000E, kPush1 = 0x0001000E, kPushResult = 0x00000010;
+        constexpr uint32_t kCustomSettingsCall = 0x42B20001; // call session command 154 (g4 #690), no argument
 
         const uint32_t* LabelTarget(const uint32_t* word)
         {
@@ -1313,10 +1314,14 @@ namespace pdnet::gamepatches
                         w[2] = 0x0000000E;
                         ++patched;
                     }
-                    // Select: count; push 1; greater-than; jump-if-zero +1; call the Gamertag window.
-                    else if (w[2] == kPush1 && w[3] == 0x00020017 && w[4] == 0x00010207 && opensGamertag(LabelTarget(w + 5)))
+                    // Select: count; push 1; greater-than; jump-if-zero +1; call the Gamertag window. Lobby Custom Settings:
+                    // that call becomes session command 154 with no argument (HookedOptionChanged opens Custom Settings
+                    // from the lobby); Experimental 212 and 213 left it, so the row still opened the empty Gamertag list.
+                    else if ((w[2] == kPush1 || w[2] == 0xFFFF000E) && w[3] == 0x00020017 && w[4] == 0x00010207 &&
+                             (opensGamertag(LabelTarget(w + 5)) || w[5] == kCustomSettingsCall))
                     {
                         w[2] = 0xFFFF000E;
+                        w[5] = kCustomSettingsCall;
                         ++patched;
                     }
                 }
@@ -2751,6 +2756,13 @@ namespace pdnet::gamepatches
         int64_t HookedOptionChanged(int32_t* args)
         {
             if (args && CurrentMenu(MenuManager()) == kStartMenu) return LogoWait(args);
+            if (g_pushMenu && CurrentMenu(MenuManager()) == kLobbyMenu) // the lobby's Custom Settings row (PatchLobbyScript)
+            {
+                int64_t sound[2] = { 0, 0 };
+                reinterpret_cast<InputFn>(At(0x140261750))(sound); // the menu's select sound
+                OpenCustomSettings(MenuManager());
+                return 0;
+            }
             if (!InSettings() || !args) return g_optionChanged ? g_optionChanged(args) : 0;
             int64_t input[2] = { 0, 0 };
             int64_t buttons = reinterpret_cast<InputFn>(At(0x1402168a0))(input); // g1 #37 (0): the buttons, as the script reads them
@@ -4295,22 +4307,6 @@ namespace pdnet::gamepatches
         {
             NoteState(args);
             int64_t manager = MenuManager();
-            // Lobby Custom Settings: A on the Options window's third row (Gamertag in the script). The game turns a list's
-            // A into an event for the script (manager +0x10414 = 5, +0x10418 the window); it is taken here, before the
-            // script's handler reads it (it would open the Gamertag player picker), and Custom Settings opens instead.
-            // (Experimental 212: a check on the buttons themselves never saw the lobby's A.)
-            if (manager && g_pushMenu && CurrentMenu(manager) == kLobbyMenu)
-            {
-                int32_t& event = *reinterpret_cast<int32_t*>(manager + 0x10414);
-                int32_t window = *reinterpret_cast<int32_t*>(manager + 0x10418);
-                if (event == 5 && window == kLobbyOptionsWindow && WindowAt(manager, window)[0x12 / 2] == kCustomSettingsRow)
-                {
-                    event = 0;
-                    int64_t sound[2] = { 0, 0 };
-                    reinterpret_cast<InputFn>(At(0x140261750))(sound); // the menu's select sound
-                    OpenCustomSettings(manager);
-                }
-            }
             if (manager && CurrentMenu(manager) == kCharacterMenu && g_forceBack.exchange(false))
             {
                 *reinterpret_cast<int32_t*>(manager + 0x10414) = 6; // the B event: the script runs its back (the Advanced list's pick is stored)
